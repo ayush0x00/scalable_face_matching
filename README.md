@@ -70,7 +70,6 @@ asyncio.run(main())
 mercle/
 ├── face_embedding_pipeline.py    # Core ML pipeline and models
 ├── security_components.py       # Security and attack detection
-├── data_operations.py            # Data curation and augmentation
 ├── training_pipeline.py         # Distributed training system
 ├── system_orchestrator.py       # Main system coordination
 ├── proof_of_concept.py          # Demo and validation
@@ -715,7 +714,7 @@ The system balances competing demands through careful architectural decisions an
 This solution successfully addresses all required components:
 - ✅ **System design**: Complete architecture with modules and data flow
 - ✅ **Training & evaluation**: Multi-stage pipeline with comprehensive metrics
-- ✅ **Data operations**: Quality control, augmentation, and demographic balancing
+# Data operations removed
 - ✅ **Scale challenges**: Hierarchical search enabling billion-scale performance
 - ✅ **Security mindset**: Multi-modal defense against all major attack vectors
 - ✅ **Product constraints**: Detailed latency budgets and UX trade-off analysis

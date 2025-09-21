@@ -20,7 +20,7 @@ from security_components import (
     PresentationAttackDetector, AdversarialDefense, 
     PrivacyProtection, SecurityMonitor
 )
-from data_operations import DataCurator, DataSample
+# Data operations removed
 from training_pipeline import TrainingPipeline, TrainingConfig
 
 logger = logging.getLogger(__name__)

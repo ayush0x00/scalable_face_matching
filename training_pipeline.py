@@ -25,8 +25,19 @@ import matplotlib.pyplot as plt
 from tqdm import tqdm
 
 from face_embedding_pipeline import FaceEmbeddingModel, ArcFaceHead
-from data_operations import DataSample, DataCurator, DataAugmentation
+# Data operations removed
 from security_components import AdversarialDefense, PrivacyProtection
+
+# Simple DataSample class (replacing data_operations)
+@dataclass
+class DataSample:
+    """Container for a single data sample"""
+    image: np.ndarray
+    user_id: str
+    quality_score: float
+    demographics: Dict
+    metadata: Dict
+    is_synthetic: bool = False
 
 logger = logging.getLogger(__name__)
 
@@ -75,9 +86,12 @@ class TrainingConfig:
     save_frequency: int = 10  # epochs
     
     # Paths
-    data_path: str = '/data/face_embeddings'
-    checkpoint_path: str = '/checkpoints'
-    log_path: str = '/logs'
+    data_path: str = '/Users/ayush/Desktop/mercle/data/face_embeddings'
+    checkpoint_path: str = '/Users/ayush/Desktop/mercle/checkpoints'
+    log_path: str = '/Users/ayush/Desktop/mercle/logs'
+    
+    # Resume training
+    resume_from_checkpoint: Optional[str] = None
 
 
 @dataclass
@@ -107,10 +121,8 @@ class FaceEmbeddingDataset(Dataset):
     Handles loading, preprocessing, and augmentation of face images
     """
     
-    def __init__(self, samples: List[DataSample], augmentation: DataAugmentation, 
-                 is_training: bool = True):
+    def __init__(self, samples: List[DataSample], is_training: bool = True):
         self.samples = samples
-        self.augmentation = augmentation
         self.is_training = is_training
         
         # Create user_id to class_id mapping
@@ -127,8 +139,9 @@ class FaceEmbeddingDataset(Dataset):
     def __getitem__(self, idx: int) -> Tuple[torch.Tensor, int, Dict]:
         sample = self.samples[idx]
         
-        # Get image and apply augmentation
-        image_tensor = self.augmentation.augment_image(sample.image, self.is_training)
+        # Simple preprocessing (no augmentation)
+        image = sample.image.astype(np.float32) / 255.0  # Normalize to [0,1]
+        image_tensor = torch.from_numpy(image).permute(2, 0, 1)  # HWC to CHW
         
         # Get class label
         class_id = self.user_to_class[sample.user_id]
@@ -412,9 +425,16 @@ class TrainingPipeline:
         # Initialize model and training components
         self._setup_training(train_samples, val_samples)
         
+        # Resume from checkpoint if specified
+        if self.config.resume_from_checkpoint:
+            if self.load_checkpoint(self.config.resume_from_checkpoint):
+                logger.info(f"Resuming training from epoch {self.current_epoch}")
+            else:
+                logger.warning("Failed to load checkpoint, starting from scratch")
+        
         # Initialize logging
         if self.config.local_rank == 0:
-            wandb.init(project='face-embedding-training', config=asdict(self.config))
+            wandb.init(project='face-embedding-training', config=self.config.__dict__)
         
         # Training loop
         for epoch in range(self.current_epoch, self.config.epochs):
@@ -465,11 +485,9 @@ class TrainingPipeline:
     
     def _setup_training(self, train_samples: List[DataSample], val_samples: List[DataSample]):
         """Setup model, data loaders, and training components"""
-        # Create datasets
-        augmentation = DataAugmentation()
-        
-        train_dataset = FaceEmbeddingDataset(train_samples, augmentation, is_training=True)
-        val_dataset = FaceEmbeddingDataset(val_samples, augmentation, is_training=False)
+        # Create datasets (no augmentation)
+        train_dataset = FaceEmbeddingDataset(train_samples, is_training=True)
+        val_dataset = FaceEmbeddingDataset(val_samples, is_training=False)
         
         # Create data loaders
         if self.config.world_size > 1:
@@ -532,9 +550,60 @@ class TrainingPipeline:
         
         # Initialize mixed precision scaler
         if self.config.mixed_precision:
-            self.scaler = torch.cuda.amp.GradScaler()
+            self.scaler = torch.amp.GradScaler('cuda')
         
         logger.info("Training setup completed")
+    
+    def load_checkpoint(self, checkpoint_path: str) -> bool:
+        """
+        Load checkpoint and resume training state
+        
+        Args:
+            checkpoint_path: Path to checkpoint file
+            
+        Returns:
+            True if checkpoint loaded successfully, False otherwise
+        """
+        try:
+            if not os.path.exists(checkpoint_path):
+                logger.warning(f"Checkpoint file not found: {checkpoint_path}")
+                return False
+            
+            logger.info(f"Loading checkpoint from: {checkpoint_path}")
+            checkpoint = torch.load(checkpoint_path, map_location=self.device)
+            
+            # Load model state
+            if 'model_state_dict' in checkpoint:
+                self.model.load_state_dict(checkpoint['model_state_dict'])
+                logger.info("Model state loaded successfully")
+            
+            # Load optimizer state
+            if 'optimizer_state_dict' in checkpoint and self.optimizer is not None:
+                self.optimizer.load_state_dict(checkpoint['optimizer_state_dict'])
+                logger.info("Optimizer state loaded successfully")
+            
+            # Load scheduler state
+            if 'scheduler_state_dict' in checkpoint and self.scheduler is not None:
+                self.scheduler.load_state_dict(checkpoint['scheduler_state_dict'])
+                logger.info("Scheduler state loaded successfully")
+            
+            # Load scaler state
+            if 'scaler_state_dict' in checkpoint and self.scaler is not None:
+                self.scaler.load_state_dict(checkpoint['scaler_state_dict'])
+                logger.info("Scaler state loaded successfully")
+            
+            # Load training state
+            self.current_epoch = checkpoint.get('epoch', 0)
+            self.best_metric = checkpoint.get('best_metric', 0.0)
+            
+            logger.info(f"Training state restored: epoch {self.current_epoch}, "
+                      f"best metric {self.best_metric:.4f}")
+            
+            return True
+            
+        except Exception as e:
+            logger.error(f"Failed to load checkpoint: {e}")
+            return False
     
     def _train_epoch(self) -> Dict[str, float]:
         """Train for one epoch"""
@@ -543,34 +612,20 @@ class TrainingPipeline:
         total_loss = 0.0
         num_batches = 0
         
-        # Setup data augmentation for this epoch
-        augmentation = DataAugmentation()
-        
         progress_bar = tqdm(self.train_loader, desc=f"Epoch {self.current_epoch}")
         
         for batch_idx, (images, labels, metadata) in enumerate(progress_bar):
             images = images.to(self.device)
             labels = labels.to(self.device)
             
-            # Apply MixUp/CutMix augmentation
-            if self.config.use_mixup and np.random.rand() > 0.5:
-                images, labels_a, labels_b, lam = augmentation.mixup_augmentation(
-                    images, labels, self.config.mixup_alpha
-                )
-                mixed_batch = True
-            elif self.config.use_cutmix and np.random.rand() > 0.5:
-                images, labels_a, labels_b, lam = augmentation.cutmix_augmentation(
-                    images, labels, self.config.cutmix_alpha
-                )
-                mixed_batch = True
-            else:
-                mixed_batch = False
+            # No augmentation (data_operations removed)
+            mixed_batch = False
             
             # Forward pass
             self.optimizer.zero_grad()
             
             if self.config.mixed_precision:
-                with torch.cuda.amp.autocast():
+                with torch.amp.autocast('cuda'):
                     if mixed_batch:
                         loss = self._compute_mixed_loss(images, labels_a, labels_b, lam)
                     else:
@@ -657,7 +712,7 @@ class TrainingPipeline:
             'model_state_dict': self.model.state_dict(),
             'optimizer_state_dict': self.optimizer.state_dict(),
             'best_metric': self.best_metric,
-            'config': asdict(self.config)
+            'config': self.config.__dict__
         }
         
         if self.scheduler:
@@ -711,13 +766,13 @@ if __name__ == "__main__":
         num_classes=100,  # Small number of classes
         world_size=1,   # Single GPU
         eval_frequency=2,
-        save_frequency=2
+        save_frequency=2,
+        resume_from_checkpoint=None  # No checkpoint to resume from initially
     )
     
     # Generate synthetic training data
     def generate_training_data(num_samples: int = 1000) -> Tuple[List[DataSample], List[DataSample]]:
         """Generate synthetic training and validation data"""
-        from data_operations import DataSample
         
         all_samples = []
         
